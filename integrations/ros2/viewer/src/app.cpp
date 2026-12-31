@@ -193,12 +193,17 @@ int fuzzyScore(const std::string &text, const std::string &query) {
     return score;
 }
 
-// A folder in the desktop's file manager (xdg-open), without waiting for it.
+// A folder in the desktop's file manager (xdg-open, open on macOS), without waiting for it.
 void openFolder(const fs::path &folder) {
+#ifdef __APPLE__
+    const char *opener = "open";
+#else
+    const char *opener = "xdg-open";
+#endif
     pid_t pid = 0;
     const std::string path = folder.string();
-    char *argv[] = {const_cast<char *>("xdg-open"), const_cast<char *>(path.c_str()), nullptr};
-    if (posix_spawnp(&pid, "xdg-open", nullptr, nullptr, argv, environ) == 0)
+    char *argv[] = {const_cast<char *>(opener), const_cast<char *>(path.c_str()), nullptr};
+    if (posix_spawnp(&pid, opener, nullptr, nullptr, argv, environ) == 0)
         std::thread([pid] { waitpid(pid, nullptr, 0); }).detach();
 }
 
@@ -3647,7 +3652,7 @@ std::vector<App::PaletteCommand> App::paletteCommands() {
     for (const auto &theme : themes())
         add("Theme", theme.label, currentTheme() == theme.id, [this, id = theme.id] { setTheme(id); });
     add("Interface scale", "Match desktop", uiScaleSetting_ <= 0, [this] { setUiScale(0); });
-    for (const float scale : {1.f, 1.25f, 1.5f, 1.75f, 2.f})
+    for (const float scale : {.5f, .75f, 1.f, 1.25f, 1.5f, 1.75f, 2.f})
         add("Interface scale", std::to_string(int(std::lround(scale * 100))) + " %",
             uiScaleSetting_ > 0 && std::abs(uiScaleSetting_ - scale) < .01f, [this, scale] { setUiScale(scale); });
     if (poolSwitch_.packs.empty())
@@ -4191,7 +4196,8 @@ void App::applyPendingUiScale() {
 void App::drawScaleMenu() {
     if (!ImGui::BeginMenu("Interface scale"))
         return;
-    for (const float scale : {1.f, 1.25f, 1.5f, 1.75f, 2.f}) {
+    // 50 / 75 %: a laptop panel (a MacBook's "looks like" resolution) fits more of the layout
+    for (const float scale : {.5f, .75f, 1.f, 1.25f, 1.5f, 1.75f, 2.f}) {
         char label[16];
         std::snprintf(label, sizeof(label), "%d %%", int(std::lround(scale * 100)));
         if (ImGui::MenuItem(label, nullptr, uiScaleSetting_ == scale))
@@ -5112,7 +5118,14 @@ void App::drawPoolView(double time, float dt) {
         ih = std::min(viewHeight, width / aspect);
         iw = ih * aspect;
     }
-    const int rw = std::max(16, int(iw)), rh = std::max(16, int(ih));
+    // Render at the display's pixel density: a Retina Mac has 2 x 2 pixels per point, and the image is still drawn
+    // at iw x ih points below. depthPoint works in uv and the frame's own size, so it follows. Linux keeps 1.
+#ifdef __APPLE__
+    const float density = std::max(1.f, window_->pixelRatio());
+#else
+    const float density = 1;
+#endif
+    const int rw = std::max(16, int(iw * density)), rh = std::max(16, int(ih * density));
     // A sensor view keeps its own field of view at any displayed size.
     if (sensor) {
         auto k = sensor->k;

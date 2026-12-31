@@ -1,6 +1,9 @@
 // Window: GLFW window and GL 3.3 context, ImGui setup and fonts, frame presentation, detached (loading-screen)
 // frames, X11 move / resize for the custom title bar, and PNG read / write.
 #include "window.hpp"
+#ifdef __APPLE__
+#include "dock_icon.hpp"
+#endif
 #include "nereus/ros_viewer/theme.hpp"
 #include <GL/glew.h>
 #include <GLFW/glfw3.h>
@@ -15,8 +18,10 @@
 #include <png.h>
 #include <stdexcept>
 #include <strings.h>
+#ifdef NEREUS_VIEWER_X11
 #define GLFW_EXPOSE_NATIVE_X11
 #include <GLFW/glfw3native.h> // after everything else: X11 headers define macros such as None and Status
+#endif
 
 namespace nereus::ros_viewer::host {
 Window::Window(int width, int height, const std::string &titleText, bool hidden, bool vsync, bool customTitleBar)
@@ -30,6 +35,11 @@ Window::Window(int width, int height, const std::string &titleText, bool hidden,
     glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
     glfwWindowHint(GLFW_OPENGL_FORWARD_COMPAT, GL_TRUE);
     glfwWindowHint(GLFW_VISIBLE, hidden ? GLFW_FALSE : GLFW_TRUE);
+#ifdef __APPLE__
+    // The custom title bar needs X11, so macOS always falls back to the system one (below). Decide that before the
+    // window exists: created undecorated, maximized, then decorated, the Cocoa window couldn't be resized.
+    custom_ = false;
+#endif
     glfwWindowHint(GLFW_DECORATED, custom_ ? GLFW_FALSE : GLFW_TRUE);
     window_ = glfwCreateWindow(width, height, titleText.c_str(), nullptr, nullptr);
     if (!window_) {
@@ -40,8 +50,7 @@ Window::Window(int width, int height, const std::string &titleText, bool hidden,
     // The configured size is at 100 %: on a scaled desktop (GNOME at 200 %) the window opens that size in the
     // desktop's units, or maximized when that would not fit the screen. Capture runs keep the exact pixels.
     if (!hidden) {
-        float scaleX = 1, scaleY = 1;
-        glfwGetWindowContentScale(window_, &scaleX, &scaleY);
+        const float scaleX = contentScale(), scaleY = scaleX;
         int areaX = 0, areaY = 0, areaW = 0, areaH = 0;
         if (GLFWmonitor *monitor = glfwGetPrimaryMonitor())
             glfwGetMonitorWorkarea(monitor, &areaX, &areaY, &areaW, &areaH);
@@ -52,7 +61,12 @@ Window::Window(int width, int height, const std::string &titleText, bool hidden,
             glfwSetWindowSize(window_, scaledW, scaledH);
     }
 
-    if (custom_ && !glfwGetX11Display()) { // no window-manager protocol to move / resize with
+#ifdef NEREUS_VIEWER_X11
+    const bool x11 = glfwGetX11Display() != nullptr;
+#else
+    const bool x11 = false;
+#endif
+    if (custom_ && !x11) { // no window-manager protocol to move / resize with
         custom_ = false;
         glfwSetWindowAttrib(window_, GLFW_DECORATED, GLFW_TRUE);
     }
@@ -89,7 +103,17 @@ float Window::contentScale() const {
         return scale_;
     float x = 1, y = 1;
     glfwGetWindowContentScale(window_, &x, &y);
-    return scale_ = std::isfinite(x) && x > 0 ? x : 1;
+    // macOS scales points to pixels itself: only what's left over is ours
+    return scale_ = std::isfinite(x) && x > 0 ? x / pixelRatio() : 1;
+}
+
+float Window::pixelRatio() const {
+    if (detached_)
+        return ratio_;
+    int w = 0, h = 0, fw = 0, fh = 0;
+    glfwGetWindowSize(window_, &w, &h);
+    glfwGetFramebufferSize(window_, &fw, &fh);
+    return ratio_ = w > 0 && fw > 0 ? float(fw) / float(w) : 1;
 }
 
 namespace {
@@ -145,13 +169,25 @@ void Window::loadFonts(float ui, float titleBar, const Theme &theme, const std::
             body = theme.fontPoints * 96.f / 72.f; // points to pixels at 96 dpi
     }
 
+    // The default faces are where Debian / Ubuntu install them. Elsewhere (macOS, Nix) ask fontconfig for the same
+    // family rather than dropping to ImGui's bitmap font; with those files present nothing changes.
+    if (!std::filesystem::exists(font)) {
+        if (const auto dejavu = fontFile("DejaVu Sans", "Book"); !dejavu.empty()) {
+            font = dejavu;
+            const auto dejavuBold = fontFile("DejaVu Sans", "Bold");
+            bold = dejavuBold.empty() ? dejavu : dejavuBold;
+        }
+    }
+
     // Every size scales with the body size (k) and the interface scale; the title bar's with `titleBar`.
     const float k = body / 15;
     // Latin-1 and general punctuation (dashes, ellipsis, the › of field paths)
     static const ImWchar ranges[] = {0x0020, 0x00FF, 0x2010, 0x203A, 0};
     if (std::filesystem::exists(font)) {
+        ImFontConfig config;
+        config.RasterizerDensity = pixelRatio(); // sharp on a Retina Mac
         const auto add = [&](const char *file, float size) {
-            return io.Fonts->AddFontFromFileTTF(file, size, nullptr, ranges);
+            return io.Fonts->AddFontFromFileTTF(file, size, &config, ranges);
         };
         normal = add(font.c_str(), 15 * k * ui);
         const auto *heavy = std::filesystem::exists(bold) ? bold.c_str() : font.c_str();
@@ -329,12 +365,21 @@ void Window::setIcon(const std::vector<std::filesystem::path> &pngs) {
         pixels.push_back(std::move(rgba));
         images.push_back({width, height, pixels.back().data()});
     }
+#ifdef __APPLE__
+    if (!pngs.empty())
+        setDockIcon(pngs.back()); // no window icons on macOS: the Dock's, from the largest
+#else
     if (!images.empty())
         glfwSetWindowIcon(window_, int(images.size()), images.data());
+#endif
 }
 
 unsigned long Window::x11Id() const {
+#ifdef NEREUS_VIEWER_X11
     return glfwGetX11Display() ? static_cast<unsigned long>(glfwGetX11Window(window_)) : 0;
+#else
+    return 0;
+#endif
 }
 
 void Window::beginMove() {
@@ -350,6 +395,9 @@ void Window::beginResize(int edge) {
 // decorations would (snapping, tiling, maximize on drag). It also takes the button release, so ImGui is told the
 // button went up.
 void Window::moveResize(long direction) {
+#ifndef NEREUS_VIEWER_X11
+    (void)direction; // only with the custom title bar, which needs X11
+#else
     Display *display = glfwGetX11Display();
     const ::Window window = glfwGetX11Window(window_);
     if (!display || !window)
@@ -376,6 +424,7 @@ void Window::moveResize(long direction) {
     XFlush(display);
 
     ImGui::GetIO().AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+#endif
 }
 
 // libpng simplified API, converting any PNG to RGBA8.
